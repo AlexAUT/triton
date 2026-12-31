@@ -217,20 +217,26 @@ LogicalResult verifyTDMBuffer(Operation *op, triton::TensorDescType descTy,
   return success();
 }
 
-// Require the standard row-major mapping from offsets to coordinates.
-bool isCanonicalRowMajor(gpu::PaddedSharedEncodingAttr layout) {
-  auto ll = layout.getLinearComponent();
-  auto dims = llvm::to_vector(ll.getOutDimNames());
-  auto shape = llvm::to_vector_of<int64_t>(ll.getOutDimSizes());
-  auto perCTA = gpu::getShapePerCTA(layout, shape);
-  auto order =
-      llvm::to_vector(llvm::reverse(llvm::seq<unsigned>(shape.size())));
+// TDM addresses each warp's base separately, so the layout may permute
+// whole tiles but must be row-major within each tile.
+bool isRowMajorTile(gpu::PaddedSharedEncodingAttr layout,
+                    ArrayRef<int64_t> tile) {
+  const auto &ll = layout.getLinearComponent();
+  if (tile.size() != ll.getNumOutDims() ||
+      !llvm::all_of(tile, llvm::isPowerOf2_64))
+    return false;
   auto offset = StringAttr::get(layout.getContext(), "offset");
-  return ll.sublayout({offset}, dims)
-      .equalIgnoringOutDimSizes(
-          triton::identityStandardND(
-              offset, llvm::to_vector_of<unsigned>(perCTA), order)
-              .transposeOuts(dims));
+  auto order = llvm::to_vector(llvm::reverse(llvm::seq<unsigned>(tile.size())));
+  auto rowMajor = triton::identityStandardND(
+      offset, llvm::to_vector_of<unsigned>(tile), order);
+  auto dims = llvm::to_vector(ll.getOutDimNames());
+  return divideLeft(ll, rowMajor.transposeOuts(dims)).has_value();
+}
+
+bool isCanonicalRowMajor(gpu::PaddedSharedEncodingAttr layout) {
+  auto shape =
+      llvm::to_vector_of<int64_t>(layout.getLinearComponent().getOutDimSizes());
+  return isRowMajorTile(layout, gpu::getShapePerCTA(layout, shape));
 }
 
 // Verify the descriptor and allocation carry a consistent TDM shared layout
@@ -2009,6 +2015,10 @@ LogicalResult verifyTDMCopyTile(Operation *op, ArrayRef<int64_t> shape,
   }
   for (auto [size, count] : llvm::zip_equal(tile, warps))
     size /= count;
+  auto padded = gpu::getPaddedEncoding(encoding);
+  if (padded && !isRowMajorTile(padded, tile))
+    return op->emitOpError(
+        "TDM requires a row-major layout within each warp's tile");
   tile.back() += storePadding;
   return verifyTDMTileSize(op, tile);
 }

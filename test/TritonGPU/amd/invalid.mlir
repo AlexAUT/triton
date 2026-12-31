@@ -1781,6 +1781,34 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
 
 // -----
 
+// Swapping rows 1 and 2 is legal with one row per warp, but not when
+// warp_used_hint assigns the entire transfer to one warp.
+#padded = #ttg.padded_shared<[16:+2] {offset = [[0, 1], [0, 2], [0, 4], [0, 8], [2, 0], [1, 0]], block = []}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @tdm_permuted_rows(%desc: !tt.tensordesc<4x16xf16, #padded>, %buf: !ttg.memdesc<4x16xf16, #padded, #smem, mutable>) {
+    amdg.async_tdm_copy_global_to_local %desc into %buf : !tt.tensordesc<4x16xf16, #padded> -> !ttg.memdesc<4x16xf16, #padded, #smem, mutable>
+    amdg.async_tdm_wait {num = 0 : i32}
+    // expected-error @+1 {{TDM requires a row-major layout within each warp's tile}}
+    amdg.async_tdm_copy_global_to_local %desc into %buf {warp_used_hint = 1 : i32} : !tt.tensordesc<4x16xf16, #padded> -> !ttg.memdesc<4x16xf16, #padded, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+#padded = #ttg.padded_shared<[16:+2] {offset = [[0, 1], [0, 2], [0, 4], [0, 8], [2, 0], [1, 0]], block = []}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @tdm_store_permuted_rows(%desc: !tt.tensordesc<4x16xf16, #padded>, %src: !ttg.memdesc<4x16xf16, #padded, #smem, mutable>) {
+    // expected-error @+1 {{TDM requires a row-major layout within each warp's tile}}
+    amdg.async_tdm_copy_local_to_global %desc from %src : !ttg.memdesc<4x16xf16, #padded, #smem, mutable> -> !tt.tensordesc<4x16xf16, #padded>
+    tt.return
+  }
+}
+
+// -----
+
 // One piece of a partitioned buffer whose padded inner layout permutes rows (1 and 2): the load lowering writes each
 // warp's tile row-major, so it is rejected.
 #inner = #ttg.padded_shared<[128:+4] {offset = [[0, 0, 1], [0, 0, 2], [0, 0, 4], [0, 0, 8], [0, 0, 16], [0, 0, 32], [0, 0, 64], [0, 0, 128], [0, 2, 0], [0, 1, 0], [0, 4, 0], [0, 8, 0], [0, 16, 0], [0, 32, 0]], block = []}>
